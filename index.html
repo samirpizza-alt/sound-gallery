@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sound gallery</title>
+<style>
+  :root { color-scheme: light; --bg: #fff; --red: #e0201b; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  canvas.over { cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Sound gallery: drag to explore, click a red symbol to play or stop a recording"></canvas>
+<script>
+(() => {
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const RED = getComputedStyle(document.documentElement).getPropertyValue('--red').trim();
+
+  // World is three viewport-widths wide and tall; the visitor starts in the middle cell.
+  let vw = innerWidth, vh = innerHeight;
+  const MAP = 5;  // map is MAP x MAP screens
+  const WORLD_W = vw * MAP, WORLD_H = vh * MAP;
+  const cam = { x: vw * (MAP - 1) / 2, y: vh * (MAP - 1) / 2 };           // top-left of viewport in world coords
+  const R = 17;                            // collision radius
+  const HIT = 26;                          // click radius
+  // One file per symbol, in order. Leave empty to use placeholder tones.
+  // For the real thing: Array.from({length: 50}, (_, i) => `audio/${String(i + 1).padStart(2, '0')}.m4a`)
+  const RECORDING_COUNT = 237;  // set this to the number of files in audio/
+  const RECORDINGS = Array.from({ length: RECORDING_COUNT }, (_, i) => `audio/${String(i + 1).padStart(2, '0')}.m4a`);
+  const COUNT = RECORDINGS.length || 50;
+
+  // Placeholder audio: one tone per symbol, placed by where the symbol sits on screen.
+  // Swap startVoice/stopVoice for real recordings later; updateAudio stays the same.
+  let actx = null;
+  const voices = new Map();
+  const SCALE = [0, 2, 4, 7, 9];
+  function startVoice(d) {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    if (RECORDINGS[d.id]) return startRecording(d);
+    const osc = actx.createOscillator();
+    osc.frequency.value = 130.8 * Math.pow(2, (SCALE[d.id % 5] + 12 * (Math.floor(d.id / 5) % 4)) / 12);
+    osc.type = ['sine', 'triangle', 'sawtooth'][Math.floor(d.id / 20)];  // 20 pitches x 3 timbres
+    const gain = actx.createGain(); gain.gain.value = 0;
+    const pan = actx.createStereoPanner();
+    osc.connect(gain); gain.connect(pan); pan.connect(actx.destination);
+    const v = { osc, gain, pan };
+    osc.onended = () => {
+      if (voices.get(d.id) === v) { voices.delete(d.id); d.playing = false; }  // recording ended: revert
+      osc.disconnect(); gain.disconnect(); pan.disconnect();
+    };
+    voices.set(d.id, v);
+    osc.start();
+    osc.stop(actx.currentTime + 8 + Math.random() * 12);  // stand-in for recording length
+    updateAudio();
+  }
+  // Streams the file on first play (nothing is downloaded at page load).
+  function startRecording(d) {
+    const el = new Audio();
+    el.preload = 'auto';
+    el.src = RECORDINGS[d.id];
+    const gain = actx.createGain(); gain.gain.value = 0;
+    const pan = actx.createStereoPanner();
+    actx.createMediaElementSource(el).connect(gain);
+    gain.connect(pan); pan.connect(actx.destination);
+    const v = { el, gain, pan };
+    const finish = () => {
+      d.loading = false;
+      if (voices.get(d.id) === v) { voices.delete(d.id); d.playing = false; }  // ended or failed: revert
+      el.pause(); gain.disconnect(); pan.disconnect();
+    };
+    d.loading = true;  // square is drawn faded until sound actually starts
+    el.addEventListener('playing', () => { d.loading = false; });
+    el.addEventListener('ended', finish);
+    el.addEventListener('error', finish);
+    voices.set(d.id, v);
+    el.play().catch(finish);
+    updateAudio();
+  }
+  function stopVoice(d) {
+    const v = voices.get(d.id);
+    if (!v) return;
+    voices.delete(d.id);
+    v.gain.gain.setTargetAtTime(0, actx.currentTime, 0.03);
+    if (v.el) {
+      const el = v.el; d.loading = false;
+      setTimeout(() => { el.pause(); el.removeAttribute('src'); el.load(); v.gain.disconnect(); v.pan.disconnect(); }, 150);
+    } else v.osc.stop(actx.currentTime + 0.2);
+  }
+  function updateAudio() {
+    if (!actx) return;
+    const range = Math.max(vw, 700);  // distance at which a sound fades to silence
+    for (const [id, v] of voices) {
+      const d = dots[id];
+      const dx = d.x - (cam.x + vw / 2), dy = d.y - (cam.y + vh / 2);
+      const near = Math.max(0, 1 - Math.hypot(dx, dy) / range);
+      v.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, dx / (vw / 2))), actx.currentTime, 0.05);
+      v.gain.gain.setTargetAtTime(0.12 * near * near, actx.currentTime, 0.05);
+    }
+  }
+
+  const dots = [];
+  for (let i = 0; i < COUNT; i++) {
+    const a = Math.random() * Math.PI * 2, s = 40 + Math.random() * 50; // px/sec
+    dots.push({
+      id: i, playing: false, k: 1,
+      x: R + Math.random() * (WORLD_W - 2 * R),
+      y: R + Math.random() * (WORLD_H - 2 * R),
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s
+    });
+  }
+
+  function resize() {
+    vw = innerWidth; vh = innerHeight;
+    const d = devicePixelRatio || 1;
+    cv.width = vw * d; cv.height = vh * d;
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+    clamp();
+  }
+  function clamp() {
+    cam.x = Math.max(0, Math.min(WORLD_W - vw, cam.x));
+    cam.y = Math.max(0, Math.min(WORLD_H - vh, cam.y));
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---- Physics ----
+  function step(dt) {
+    for (const d of dots) {
+      d.k += ((d.playing ? 0.08 : 1) - d.k) * Math.min(1, dt * 3);  // ease to a crawl while playing
+      d.x += d.vx * dt * d.k; d.y += d.vy * dt * d.k;
+      if (d.x < R) { d.x = R; d.vx = Math.abs(d.vx); }
+      if (d.x > WORLD_W - R) { d.x = WORLD_W - R; d.vx = -Math.abs(d.vx); }
+      if (d.y < R) { d.y = R; d.vy = Math.abs(d.vy); }
+      if (d.y > WORLD_H - R) { d.y = WORLD_H - R; d.vy = -Math.abs(d.vy); }
+    }
+    for (let i = 0; i < dots.length; i++) {
+      for (let j = i + 1; j < dots.length; j++) {
+        const a = dots[i], b = dots[j];
+        let dx = b.x - a.x, dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy), min = R * 2;
+        if (dist > 0 && dist < min) {
+          dx /= dist; dy /= dist;
+          const push = (min - dist) / 2;
+          a.x -= dx * push; a.y -= dy * push;
+          b.x += dx * push; b.y += dy * push;
+          const rel = (b.vx - a.vx) * dx + (b.vy - a.vy) * dy;
+          if (rel < 0) {                 // equal-mass elastic bounce
+            a.vx += rel * dx; a.vy += rel * dy;
+            b.vx -= rel * dx; b.vy -= rel * dy;
+          }
+        }
+      }
+    }
+  }
+
+  // ---- Drawing ----
+  function draw() {
+    ctx.clearRect(0, 0, vw, vh);
+    ctx.fillStyle = RED;
+    for (const d of dots) {
+      const x = d.x - cam.x, y = d.y - cam.y;
+      if (x < -30 || y < -30 || x > vw + 30 || y > vh + 30) continue;
+      ctx.globalAlpha = d.loading ? 0.45 : 1;
+      ctx.beginPath();
+      if (d.playing) {
+        ctx.rect(x - 11, y - 11, 22, 22);
+      } else {
+        ctx.moveTo(x - 9, y - 12);
+        ctx.lineTo(x + 13, y);
+        ctx.lineTo(x - 9, y + 12);
+        ctx.closePath();
+      }
+      ctx.fill();
+    }
+  }
+
+  let last = performance.now();
+  function frame(t) {
+    const dt = Math.min(0.05, (t - last) / 1000); last = t;
+    step(dt);
+    updateAudio();
+    if (!dragging && (Math.abs(mvx) > 1 || Math.abs(mvy) > 1)) {  // drag momentum
+      cam.x -= mvx * dt; cam.y -= mvy * dt;
+      mvx *= 0.94; mvy *= 0.94; clamp();
+    }
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---- Interaction ----
+  let dragging = false, moved = 0, sx = 0, sy = 0, lx = 0, ly = 0, lt = 0, mvx = 0, mvy = 0;
+
+  function hit(px, py) {
+    const wx = px + cam.x, wy = py + cam.y;
+    let best = null, bd = HIT;
+    for (const d of dots) {
+      const dist = Math.hypot(d.x - wx, d.y - wy);
+      if (dist < bd) { bd = dist; best = d; }
+    }
+    return best;
+  }
+
+  cv.addEventListener('pointerdown', e => {
+    cv.setPointerCapture(e.pointerId);
+    dragging = true; moved = 0;
+    sx = lx = e.clientX; sy = ly = e.clientY; lt = performance.now();
+    mvx = mvy = 0;
+    cv.classList.add('dragging');
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!dragging) {
+      cv.classList.toggle('over', !!hit(e.clientX, e.clientY));
+      return;
+    }
+    const dx = e.clientX - lx, dy = e.clientY - ly;
+    const now = performance.now(), dt = Math.max(1, now - lt) / 1000;
+    moved = Math.max(moved, Math.hypot(e.clientX - sx, e.clientY - sy));
+    cam.x -= dx; cam.y -= dy; clamp();
+    mvx = dx / dt; mvy = dy / dt;
+    lx = e.clientX; ly = e.clientY; lt = now;
+  });
+  function release(e) {
+    if (!dragging) return;
+    dragging = false;
+    cv.classList.remove('dragging');
+    if (performance.now() - lt > 80) mvx = mvy = 0;
+    if (moved < 5) {                       // a click, not a drag
+      mvx = mvy = 0;
+      const d = hit(e.clientX, e.clientY);
+      if (d) {
+        d.playing = !d.playing;
+        if (d.playing) startVoice(d); else stopVoice(d);
+      }
+    }
+  }
+  cv.addEventListener('pointerup', release);
+  cv.addEventListener('pointercancel', () => { dragging = false; cv.classList.remove('dragging'); });
+
+  // Trackpad / wheel scrolling pans too, both axes.
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    cam.x += e.deltaX; cam.y += e.deltaY; mvx = mvy = 0; clamp();
+  }, { passive: false });
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
